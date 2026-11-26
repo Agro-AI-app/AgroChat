@@ -12,7 +12,7 @@ from .config import MODELS, configure
 
 _, CHAT_BASE = configure()
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -23,12 +23,14 @@ from open_webui.internal.db import async_engine, get_async_db_context
 from open_webui.models.chats import Chat, ChatModel, Chats
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
+from open_webui.utils.auth import get_verified_user
 from open_webui.utils.images.connections import IMAGE_CONNECTIONS_CONFIG_KEY, PUBLIC_ACCESS_GRANTS, normalize_image_connection
 
 from .documents import document_tool
 from .memory import add_memory, scheduler
 from .profiles import meta, router
 from .video import MODELS as VIDEO_MODELS, video_tools
+from . import video_retention
 
 log = logging.getLogger(__name__)
 static = Path(__file__).parent / 'static'
@@ -54,11 +56,16 @@ async def lifespan(application):
     async with native_lifespan(application):
         async with async_engine.begin() as connection:
             await connection.run_sync(meta.create_all)
+        hours = video_retention.retention_hours()
         job = asyncio.create_task(scheduler(CHAT_BASE), name='agrochat-memory')
+        cleanup = asyncio.create_task(video_retention.scheduler(hours), name='agrochat-video-cleanup')
         try:
             yield
         finally:
             job.cancel()
+            cleanup.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup
             with suppress(asyncio.CancelledError):
                 await job
 
@@ -176,6 +183,16 @@ class ManagedRoutes:
                     return await JSONResponse({'detail': 'Delete a project together with its chats.'}, status_code=409)(
                         scope, receive, send
                     )
+            if scope['method'] == 'GET' and path.startswith('/api/v1/files/') and path.endswith('/content'):
+                async def record_access(message):
+                    if (message['type'] == 'http.response.start' and message['status'] in {200, 206}
+                            and dict(message['headers']).get(b'content-type') == b'video/mp4'):
+                        try:
+                            await video_retention.touch(path.split('/')[-2])
+                        except Exception:
+                            log.exception('Could not record video access')
+                    await send(message)
+                return await self.app(scope, receive, record_access)
         await self.app(scope, receive, send)
 
 
@@ -186,6 +203,11 @@ spa = app.router.routes.pop()
 if not isinstance(spa, Mount) or spa.name != 'spa-static-files':
     raise RuntimeError('Unexpected Open WebUI frontend mount')
 app.include_router(router)
+
+
+@app.get('/agrochat/api/videos/{file_id}/retention')
+async def video_status(file_id: str, user=Depends(get_verified_user)):
+    return await video_retention.status(file_id, user.id)
 
 
 @app.get('/auth', include_in_schema=False)

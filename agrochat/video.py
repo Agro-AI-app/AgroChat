@@ -100,7 +100,8 @@ def video_tools(request, params, model):
         with path.open('rb') as stream:
             file = await upload_file_handler(request, UploadFile(stream, filename=path.name, headers=Headers({
                 'content-type': 'video/mp4'})), metadata={}, process=False, user=user)
-        await Files.update_file_data_by_id(file.id, {'agrochat_video_chat': chat, 'status': 'completed'})
+        await Files.update_file_data_by_id(file.id, {'agrochat_video_chat': chat, 'status': 'completed',
+                                                    'agrochat_video_since': int(time.time())})
         entry = {'type': 'file', 'id': file.id, 'name': path.name, 'url': f'/api/v1/files/{file.id}/content',
                  'content_type': 'video/mp4', 'size': file.meta['size']}
         attachments = [entry]
@@ -130,6 +131,8 @@ def video_tools(request, params, model):
         file = await Files.get_file_by_id_and_user_id(file_id, user.id)
         if not file or (file.data or {}).get('agrochat_video_chat') != chat:
             raise ValueError('Choose a video generated or edited in this chat.')
+        if file.data.get('agrochat_video_expired'):
+            raise ValueError(f'{file.filename} expired after inactivity. Only the filename remains; there is no footage to edit.')
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'Edited-video.mp4'
             await edit(await asyncio.to_thread(Storage.get_file, file.path), path, effect, start, duration, mute)

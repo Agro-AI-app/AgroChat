@@ -32,4 +32,43 @@
   sync();
   new MutationObserver(sync).observe(document.body, {subtree: true, childList: true});
   addEventListener('popstate', sync);
+
+  // Saved messages keep their original file URLs. Render expired MP4s as names,
+  // including the assistant's markdown link, without rewriting chat history.
+  const metadata = new Map();
+  async function syncVideos() {
+    const items = document.querySelectorAll('main video[src], main video source[src], main a[href*="/api/v1/files/"]');
+    for (const item of items) {
+      const url = new URL(item.href || item.src, location.href);
+      const id = /^\/api\/v1\/files\/([\w-]+)\/content$/.exec(url.pathname)?.[1];
+      if (!id || url.origin !== location.origin) continue;
+      if (!metadata.has(id)) metadata.set(id, fetch(`/agrochat/api/videos/${id}/retention`, {cache:'no-store'})
+        .then(r => r.ok ? r.json() : null).catch(() => null));
+      const file = await metadata.get(id);
+      if (!file || !item.isConnected) continue;
+      const node = item.closest('video') || item;
+      if (!file.expired) {
+        if (node.tagName === 'VIDEO' && node.nextElementSibling?.dataset.retention !== id) {
+          const note = document.createElement('small'); note.dataset.retention = id;
+          note.textContent = `Download to keep · Expires after ${file.hours} hours of inactivity`;
+          node.after(note);
+        }
+        continue;
+      }
+      if (node.nextElementSibling?.dataset.retention === id) node.nextElementSibling.remove();
+      const label = document.createElement('span');
+      label.className = 'agro-video-expired';
+      label.textContent = `${file.name} — Video expired`;
+      node.replaceWith(label);
+    }
+  }
+  let scheduled = false;
+  function refreshVideos() {
+    if (!scheduled) { scheduled = true; requestAnimationFrame(() => { scheduled = false; syncVideos(); }); }
+  }
+  new MutationObserver(refreshVideos).observe(document.body, {subtree:true, childList:true, attributes:true, attributeFilter:['src','href']});
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { metadata.clear(); refreshVideos(); } });
+  setInterval(() => { metadata.clear(); if (!document.hidden) refreshVideos(); }, 3600000);
+  document.addEventListener('error', e => { if (e.target instanceof HTMLVideoElement) { metadata.clear(); refreshVideos(); } }, true);
+  refreshVideos();
 })();
