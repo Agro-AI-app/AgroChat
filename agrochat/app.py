@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 import logging
 import os
 from contextlib import asynccontextmanager, suppress
@@ -27,6 +28,7 @@ from open_webui.utils.images.connections import IMAGE_CONNECTIONS_CONFIG_KEY, PU
 from .documents import document_tool
 from .memory import add_memory, scheduler
 from .profiles import meta, router
+from .video import MODELS as VIDEO_MODELS, video_tools
 
 log = logging.getLogger(__name__)
 static = Path(__file__).parent / 'static'
@@ -76,6 +78,10 @@ async def scoped_payload(request, form_data, user, metadata, model):
         raise HTTPException(404, 'Project not found.')
     form_data, metadata, events, paused = await native_payload(request, form_data, user, metadata, model)
     if not paused:
+        if not (metadata.get('tools') or {}).get('generate_video'):
+            form_data['messages'] = chat_middleware.add_or_update_system_message(
+                'Video generation and editing are unavailable for this turn. The user can change availability '
+                'between turns.', form_data['messages'])
         try:
             await add_memory(form_data, user.id, metadata)
         except Exception:
@@ -93,6 +99,10 @@ async def scoped_builtin_tools(request, extra_params, features=None, model=None,
     tools = await native_builtin_tools(request, extra_params, features, model, is_note_chat)
     if extra_params.get('__user__', {}).get('id') and not is_note_chat:
         tools['create_document'] = document_tool(request, extra_params)
+        selected = (features or {}).get('agrochat_video')
+        if (isinstance(selected, str) and selected in VIDEO_MODELS and os.getenv('AZURE_VIDEO_API_KEY', '').strip()
+                and extra_params.get('__chat_id__')):
+            tools.update(video_tools(request, extra_params, selected))
     return tools
 
 
@@ -196,16 +206,19 @@ async def project_page():
 
 @app.get('/agrochat/assets/{filename}', include_in_schema=False)
 async def assets(filename: str):
-    if filename not in {'style.css', 'profiles.js', 'account.js', 'shell.js', 'client.js', 'shell.css', 'projects.js', 'projects.css'}:
+    if filename not in {'style.css', 'profiles.js', 'account.js', 'shell.js', 'client.js', 'shell.css', 'projects.js', 'projects.css', 'video.js'}:
         raise HTTPException(404)
     return FileResponse(static / filename, headers={'Cache-Control': 'no-cache'})
 
 
 class ChatFrontend(webui.SPAStaticFiles):
+    video_script = (f"<script defer src=\"/agrochat/assets/video.js\" data-models='{json.dumps(list(VIDEO_MODELS))}'></script>"
+                    if os.getenv('AZURE_VIDEO_API_KEY', '').strip() else '')
     index = (webui.FRONTEND_BUILD_DIR / 'index.html').read_text().replace(
         '</head>', '<link rel="stylesheet" href="/agrochat/assets/shell.css">'
         '<link rel="stylesheet" href="/agrochat/assets/projects.css">'
         '<script type="module" src="/agrochat/assets/projects.js"></script>'
+        f'{video_script}'
         '<script defer src="/agrochat/assets/shell.js"></script></head>', 1,
     )
 

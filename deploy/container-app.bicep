@@ -15,6 +15,7 @@ param databaseSecretUri string
 param chatKeySecretUri string
 param embeddingKeySecretUri string
 param imageKeySecretUri string = ''
+param videoKeySecretUri string = ''
 param sessionKeySecretUri string
 param enrollmentCodeSecretUri string = ''
 @description('Optional Key Vault secret URI for the Open WebUI TOOL_SERVER_CONNECTIONS JSON array.')
@@ -50,6 +51,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
         { name: 'session-key', keyVaultUrl: sessionKeySecretUri, identity: identityId }
       ], empty(enrollmentCodeSecretUri) ? [] : [{ name: 'enrollment-code', keyVaultUrl: enrollmentCodeSecretUri, identity: identityId }],
       empty(imageKeySecretUri) ? [] : [{ name: 'image-key', keyVaultUrl: imageKeySecretUri, identity: identityId }],
+      empty(videoKeySecretUri) ? [] : [{ name: 'video-key', keyVaultUrl: videoKeySecretUri, identity: identityId }],
       empty(toolsSecretUri) ? [] : [{ name: 'tools', keyVaultUrl: toolsSecretUri, identity: identityId }])
     }
     template: {
@@ -79,6 +81,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           { name: 'PGVECTOR_CREATE_EXTENSION', value: 'false' }
         ], empty(enrollmentCodeSecretUri) ? [] : [{ name: 'AGROCHAT_ENROLLMENT_CODE', secretRef: 'enrollment-code' }],
         empty(imageKeySecretUri) ? [] : [{ name: 'AZURE_IMAGE_API_KEY', secretRef: 'image-key' }],
+        empty(videoKeySecretUri) ? [] : [{ name: 'AZURE_VIDEO_API_KEY', secretRef: 'video-key' }],
         empty(toolsSecretUri) ? [] : [{ name: 'TOOL_SERVER_CONNECTIONS', secretRef: 'tools' }])
         probes: [
           {
