@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import re
 from pathlib import PurePosixPath
 
@@ -10,6 +12,11 @@ from open_webui.utils.chat_id import is_saved_chat_id
 
 INLINE_IMAGE = re.compile(r'data:image/(png|jpeg|gif|webp|bmp|tiff);base64,', re.ASCII)
 FILE_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.IGNORECASE | re.ASCII)
+FILE_CONTENT_URL = re.compile(rf'/api/v1/files/{FILE_ID.pattern}/content(?:[?#].*)?', re.IGNORECASE | re.ASCII)
+ATTACHMENT_TIMEOUT_MS = 20_000
+# Allow the browser's attachment deadline and its 60-second Python limit, plus socket overhead.
+WORKSPACE_TIMEOUT = 90
+log = logging.getLogger(__name__)
 WORKSPACE_PROMPT = """
 
 ##### Python workspace
@@ -19,8 +26,31 @@ WORKSPACE_PROMPT = """
 - For image conversion, use `from PIL import Image`. Pillow is loaded automatically when imported.
 - TIFF attachments are binary files. Use Python to open them instead of relying on an image preview.
 - Save requested output files under `/mnt/uploads/` and tell the user the filename and that it is available in the file browser.
+- If a required attachment is unavailable, ask the user to reattach it. Only report a file as saved after writing it successfully.
 - Do not install packages or use `subprocess`.
 """
+
+
+def with_image_recovery(native_convert):
+    async def convert(form_data, user=None):
+        form_data = await native_convert(form_data, user=user)
+        # The native resolver leaves the original reference in place when storage can't read it.
+        # A file ID or app-relative path is not a valid image URL for the model provider.
+        for message in form_data.get('messages', []):
+            content = message.get('content')
+            if not isinstance(content, list):
+                continue
+            for index, item in enumerate(content):
+                if not isinstance(item, dict) or item.get('type') not in {'image_url', 'input_image'}:
+                    continue
+                url = item.get('image_url')
+                if isinstance(url, dict):
+                    url = url.get('url')
+                if isinstance(url, str) and (FILE_ID.fullmatch(url) or FILE_CONTENT_URL.fullmatch(url)):
+                    content[index] = {'type': 'text', 'text': '[Image attachment unavailable. Ask the user to reattach it if needed.]'}
+        return form_data
+
+    return convert
 
 
 async def interpreter_files(metadata, request_files, load_branch):
@@ -75,11 +105,16 @@ def with_workspace(native_event_call, load_branch):
             return None
 
         async def workspace_call(event):
-            if event.get('type') == 'execute:python':
-                data = event['data']
-                files = await interpreter_files(metadata, data.get('files'), load_branch)
-                event = {**event, 'data': {**data, 'files': files}}
-            return await call(event)
+            if event.get('type') != 'execute:python':
+                return await call(event)
+            try:
+                async with asyncio.timeout(WORKSPACE_TIMEOUT):
+                    data = event['data']
+                    files = await interpreter_files(metadata, data.get('files'), load_branch)
+                    return await call({**event, 'data': {**data, 'files': files}})
+            except TimeoutError:
+                log.warning('Python workspace timed out waiting for the browser')
+                return {'error': 'The Python workspace timed out. Keep this chat open and try again.'}
 
         return workspace_call
 
@@ -114,11 +149,23 @@ def patched_assets(frontend):
              "\t});\n\tasync function onMessage(event) {"),
             ('\n\t});\n})();\n`,hl=', '\n\t}\n})();\n`,hl='),
         )),
+        ('chunks', '*.js', (
+            ('z_=async t=>{let e=null;const n=await fetch(`${$n}/files/${t}/content`,',
+             'z_=async(t,signal)=>{let e=null;const n=await fetch(`${$n}/files/${t}/content`,'),
+            ('/content`,{method:"GET",headers:{Accept:"application/json"},credentials:"include"}).then(async r=>{if(!r.ok)throw await r.json();return await r.arrayBuffer()}',
+             '/content`,{method:"GET",headers:{Accept:"application/json"},credentials:"include",signal}).then(async r=>{if(!r.ok)throw await r.json();return await r.arrayBuffer()}'),
+        )),
         ('nodes', '0.*.js', (
             ('_e=[/\\bimport\\s+requests', '_e=[/\\b(?:from|import)\\s+PIL\\b/.test(c)?"pillow":null,/\\bimport\\s+requests'),
-            ('if(g){const oe=await $a(g);oe&&Re.push({name:W,data:oe})}',
-             'const oe=se?.inline?Uint8Array.from(atob(se.inline),x=>x.charCodeAt(0)):g?await $a(g):null;'
-             'if(oe)Re.push({name:W,data:oe})'),
+            ('let Re=[];if(S&&S.length>0)for(const se of S)try{const g=se?.id,W=se?.filename||se?.name||"file";'
+             'if(g){const oe=await $a(g);oe&&Re.push({name:W,data:oe})}}catch(g){}',
+             f'let Re=[],missing=[];const signal=AbortSignal.timeout({ATTACHMENT_TIMEOUT_MS});'
+             'for(const se of S){const W=se?.filename||se?.name||"file";try{'
+             'const oe=se?.inline?Uint8Array.from(atob(se.inline),x=>x.charCodeAt(0)):se?.id?await $a(se.id,signal):null;'
+             'if(oe)Re.push({name:W,data:oe});else missing.push(W)}catch{missing.push(W)}}'
+             'const warning=missing.length?"Could not load attachments: "+missing.join(", ")+". Reattach any required files.":"";'),
+            ('W.stderr&&(Ue=W.stderr),W.result&&(P=W.result)',
+             'Ue=[warning,W.stderr].filter(Boolean).join("\\n"),W.result&&(P=W.result)'),
         )),
         ('workers', 'pyodide.worker-*.js', (
             (',r&&r.length>0&&(Fe(r),A());try{',

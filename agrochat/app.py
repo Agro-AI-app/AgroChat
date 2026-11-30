@@ -30,7 +30,7 @@ from .documents import document_tool
 from .memory import add_memory, scheduler
 from .profiles import meta, router
 from .video import MODELS as VIDEO_MODELS, video_tools
-from .workspace import WORKSPACE_PROMPT, patched_assets, with_workspace
+from .workspace import WORKSPACE_PROMPT, patched_assets, with_image_recovery, with_workspace
 from . import video_retention
 
 log = logging.getLogger(__name__)
@@ -143,6 +143,7 @@ async def archive_all(user_id, db=None):
 webui.process_chat_payload = scoped_payload
 chat_middleware.get_builtin_tools = scoped_builtin_tools
 chat_middleware.get_event_call = with_workspace(chat_middleware.get_event_call, chat_middleware.load_messages_from_db)
+chat_middleware.convert_url_images_to_base64 = with_image_recovery(chat_middleware.convert_url_images_to_base64)
 chat_middleware.CODE_INTERPRETER_PYODIDE_PROMPT = WORKSPACE_PROMPT
 Chats.update_chat_folder_id_by_id_and_user_id = move_chat
 Chats.toggle_chat_archive_by_id = toggle_archive

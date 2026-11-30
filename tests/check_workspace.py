@@ -42,6 +42,10 @@ def serve():
             'session_id': session, 'id': str(uuid4()), 'code': body['code'], 'files': body.get('files', []),
         }})
 
+    @router.post('/test/replay')
+    async def replay(body: dict, user=Depends(get_verified_user)):
+        return await chat_middleware.convert_url_images_to_base64(body, user=user)
+
     spa = app.router.routes.pop()
     app.include_router(router)
     app.router.routes.append(spa)
@@ -85,10 +89,13 @@ def check():
             page.goto(f'/c/{chat}')
         expect(page.locator('#chat-input')).to_be_visible(timeout=30_000)
 
-        def execute(code, metadata=None, files=None):
-            result = checked(page.request.post('/test/workspace', data={
+        def execute_result(code, metadata=None, files=None, timeout=90_000):
+            return checked(page.request.post('/test/workspace', data={
                 'metadata': metadata or {'chat_id': chat}, 'code': code, 'files': files or [],
-            }, timeout=90_000))
+            }, timeout=timeout))
+
+        def execute(code, metadata=None, files=None):
+            result = execute_result(code, metadata, files)
             assert not result.get('stderr') and not result.get('error'), (result, errors)
             return result['stdout'].strip()
 
@@ -111,6 +118,49 @@ print(base64.b64encode(open('/mnt/uploads/converted.tif', 'rb').read()).decode()
         inline = {'type': 'image', 'name': 'inline.png', 'url': 'data:image/png;base64,' + png64}
         assert execute("import base64; print(base64.b64encode(open('/attachments/inline.png', 'rb').read()).decode())",
                        {'chat_id': chat, 'user_message': {'files': [inline]}}) == png64
+
+        # A lost backing file still has a DB record, as with uploads made on an old container replica.
+        missing = checked(page.request.post('/api/v1/files/?process=false', multipart={
+            'file': {**upload['file'], 'name': 'missing.png'},
+        }))
+        missing_id = missing['id']
+        stored_file = checked(page.request.get(f'/api/v1/files/{missing_id}'))
+        Path(stored_file['path']).unlink()
+        missing_url = f'/api/v1/files/{missing_id}/content'
+        assert page.request.get(missing_url).status == 404
+        replay = checked(page.request.post('/test/replay', data={'messages': [
+            {'role': 'user', 'content': [
+                {'type': 'text', 'text': 'Please use these images.'},
+                {'type': 'image_url', 'image_url': {'url': missing_id}},
+                {'type': 'image_url', 'image_url': {'url': missing_url}},
+                {'type': 'image_url', 'image_url': {'url': owner_file}},
+            ]},
+            {'role': 'user', 'content': 'Add it to the workspace.'},
+        ]}))['messages']
+        parts = replay[0]['content']
+        assert parts[0]['text'] == 'Please use these images.'
+        assert all(p['type'] == 'text' and 'reattach' in p['text'] for p in parts[1:3]), parts
+        assert parts[3]['image_url']['url'] == inline['url'], parts[3]
+        assert replay[1]['content'] == 'Add it to the workspace.'
+
+        # A fresh attachment can still be saved when older files are gone.
+        result = execute_result('''from pathlib import Path
+data = Path('/attachments/source.png').read_bytes()
+print(Path('/mnt/uploads/source.png').write_bytes(data))''',
+                                files=[{'type': 'file', 'id': missing_id}, {'type': 'file', 'id': owner_file}])
+        assert result['stdout'].strip() == str(len(png)) and 'missing.png' in result['stderr'], result
+
+        # Simulate a content download that never responds; shorten just the browser deadline.
+        page.evaluate('''() => {
+            const timeout = AbortSignal.timeout;
+            AbortSignal.timeout = ms => timeout.call(AbortSignal, ms === 20000 ? 100 : ms);
+        }''')
+        page.route(missing_url, lambda route: None)
+        with page.expect_request(lambda r: r.url == url + missing_url):
+            result = execute_result('import os; print(os.listdir("/attachments"))',
+                                    files=[{'type': 'file', 'id': missing_id}], timeout=5_000)
+        assert 'missing.png' in result['stderr'] and result['stdout'].strip() == '[]', result
+        page.unroute(missing_url)
 
         # Exercise the native composer: the TIFF should arrive as a stored file reference,
         # without sending a TIFF image to the model or asking RAG to extract it.
@@ -183,4 +233,4 @@ if __name__ == '__main__':
                     raise
                 finally:
                     stop(server)
-        print('Workspace: PNG and TIFF attachments verified in both conversion directions, including TIFF project uploads.')
+        print('Workspace: PNG/TIFF conversion, missing-image replay, and attachment error handling verified.')
