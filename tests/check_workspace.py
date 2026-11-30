@@ -111,6 +111,54 @@ print(base64.b64encode(open('/mnt/uploads/converted.tif', 'rb').read()).decode()
         inline = {'type': 'image', 'name': 'inline.png', 'url': 'data:image/png;base64,' + png64}
         assert execute("import base64; print(base64.b64encode(open('/attachments/inline.png', 'rb').read()).decode())",
                        {'chat_id': chat, 'user_message': {'files': [inline]}}) == png64
+
+        # Exercise the native composer: the TIFF should arrive as a stored file reference,
+        # without sending a TIFF image to the model or asking RAG to extract it.
+        expected = base64.b64decode(tiff)
+        uploads = [{'name': name, 'mimeType': mime, 'buffer': expected}
+                   for name, mime in (('field.tif', 'image/tiff'), ('sample.TIFF', 'application/octet-stream'))]
+        with page.expect_file_chooser() as chooser:
+            page.get_by_role('button', name='More', exact=True).click()
+            page.get_by_role('menuitem', name='Upload Files').click()
+        chooser.value.set_files(uploads)
+        for upload in uploads:
+            expect(page.get_by_text(upload['name'], exact=True)).to_be_visible()
+        page.route('**/api/chat/completions', lambda route: route.fulfill(json={'task_id': 'workspace-test'}))
+        with page.expect_request('**/api/chat/completions') as sent:
+            page.locator('#chat-input').fill('Convert the TIFF to PNG.')
+            page.locator('#chat-input').press('Enter')
+        payload = sent.value.post_data_json
+        files = payload['user_message']['files']
+        assert {(file['type'], file['name'], file['content_type']) for file in files} == {
+            ('file', upload['name'], 'application/octet-stream') for upload in uploads
+        }
+        assert {file['id'] for file in payload['files']} >= {file['id'] for file in files}
+        for file in files:
+            download = page.request.get(f"/api/v1/files/{file['id']}/content")
+            assert download.ok and download.body() == expected
+        png_result = execute('''from PIL import Image
+from io import BytesIO
+import base64
+out = BytesIO()
+Image.open('/attachments/field.tif').save(out, 'PNG')
+print(base64.b64encode(out.getvalue()).decode())''', {'chat_id': chat, 'user_message': payload['user_message']})
+        with Image.open(BytesIO(base64.b64decode(png_result))) as image:
+            assert image.format == 'PNG' and image.size == (4, 3) and image.getpixel((0, 0)) == color
+
+        page.goto('/projects')
+        page.locator('#new-project').click()
+        dialog = page.get_by_role('dialog', name='New project')
+        dialog.get_by_label('Name', exact=True).fill('TIFF context')
+        dialog.locator('input[type=file]').set_input_files(uploads[:1])
+        with page.expect_response(lambda response: response.url == f'{url}/api/v1/folders/'
+                                  and response.request.method == 'POST') as created:
+            dialog.get_by_role('button', name='Create project').click()
+        assert created.value.ok
+        page.wait_for_url('**/folders/*')
+        folder_id = page.url.rsplit('/', 1)[-1]
+        stored = checked(page.request.get(f'/api/v1/folders/{folder_id}'))['data']['files']
+        assert [file['name'] for file in stored] == ['field.tif']
+        assert page.request.get(f"/api/v1/files/{stored[0]['id']}/content").body() == expected
         browser.close()
 
 
@@ -135,4 +183,4 @@ if __name__ == '__main__':
                     raise
                 finally:
                     stop(server)
-        print('Workspace: stored and inline PNGs mounted; TIFF verified; inaccessible and stale inputs excluded.')
+        print('Workspace: PNG and TIFF attachments verified in both conversion directions, including TIFF project uploads.')

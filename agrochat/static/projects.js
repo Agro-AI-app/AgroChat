@@ -39,10 +39,14 @@ function picker() { const input=element('input'); input.type='file'; input.multi
 async function upload(input) {
   const files=[];
   for(const file of input.files) {
-    const body=new FormData(); body.append('file',file);
-    const saved=await request('/api/v1/files/?process_in_background=false',body);
-    const processing=await request(`/api/v1/files/${encodeURIComponent(saved.id)}/process/status`);
-    if(processing.status!=='completed') throw Error(`Could not process ${file.name}. Check the file and try again.`);
+    const tiff=/\.tiff?$/i.test(file.name) || /^image\/(?:x-)?tiff?$/i.test(file.type);
+    const body=new FormData();
+    body.append('file', tiff ? new File([file], file.name, {type:'application/octet-stream'}) : file);
+    const saved=await request(`/api/v1/files/?${tiff ? 'process=false' : 'process_in_background=false'}`,body);
+    if (!tiff) {
+      const processing=await request(`/api/v1/files/${encodeURIComponent(saved.id)}/process/status`);
+      if(processing.status!=='completed') throw Error(`Could not process ${file.name}. Check the file and try again.`);
+    }
     files.push({id:saved.id,type:'file',name:file.name});
   }
   return files;

@@ -17,6 +17,7 @@ WORKSPACE_PROMPT = """
 - Python runs in Pyodide in the browser. Use `os.listdir('/attachments')` to find chat and project input files.
 - Read input file bytes from `/attachments/`; these inputs are mounted fresh for each execution.
 - For image conversion, use `from PIL import Image`. Pillow is loaded automatically when imported.
+- TIFF attachments are binary files. Use Python to open them instead of relying on an image preview.
 - Save requested output files under `/mnt/uploads/` and tell the user the filename and that it is available in the file browser.
 - Do not install packages or use `subprocess`.
 """
@@ -91,6 +92,12 @@ def patched_assets(frontend):
     for folder, pattern, replacements in (
         ('chunks', 'BnHP*.js', (
             ('{type:"image",url:$s}', '{type:"image",name:Wr.name,url:$s}'),
+            # Preserve TIFF bytes and send a file reference, not an unsupported vision image.
+            ('if(ur=await Fk(ur),Xc(ur.type)||$_(ur)){',
+             'if(/\\.tiff?$/i.test(ur.name)||/^image\\/(?:x-)?tiff?$/i.test(ur.type)){'
+             'if(d())return Mt.error(c().t("TIFF uploads require a regular chat."));'
+             'return ps(new File([ur],ur.name,{type:"application/octet-stream"}),!1)}'
+             'if(ur=await Fk(ur),Xc(ur.type)||$_(ur)){'),
         )),
         ('chunks', '*.js', (
             ('if (files && files.length > 0) upload(files);\n\t\ttry {',
