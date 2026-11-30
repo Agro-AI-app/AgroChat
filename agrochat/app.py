@@ -15,7 +15,7 @@ _, CHAT_BASE = configure()
 from fastapi import Depends, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy import update
 from starlette.routing import Mount
 
@@ -30,6 +30,7 @@ from .documents import document_tool
 from .memory import add_memory, scheduler
 from .profiles import meta, router
 from .video import MODELS as VIDEO_MODELS, video_tools
+from .workspace import WORKSPACE_PROMPT, patched_assets, with_workspace
 from . import video_retention
 
 log = logging.getLogger(__name__)
@@ -141,6 +142,8 @@ async def archive_all(user_id, db=None):
 
 webui.process_chat_payload = scoped_payload
 chat_middleware.get_builtin_tools = scoped_builtin_tools
+chat_middleware.get_event_call = with_workspace(chat_middleware.get_event_call, chat_middleware.load_messages_from_db)
+chat_middleware.CODE_INTERPRETER_PYODIDE_PROMPT = WORKSPACE_PROMPT
 Chats.update_chat_folder_id_by_id_and_user_id = move_chat
 Chats.toggle_chat_archive_by_id = toggle_archive
 Chats.archive_all_chats_by_user_id = archive_all
@@ -234,6 +237,7 @@ async def assets(filename: str):
 
 
 class ChatFrontend(webui.SPAStaticFiles):
+    workspace_assets = patched_assets(webui.FRONTEND_BUILD_DIR)
     video_script = (f"<script defer src=\"/agrochat/assets/video.js\" data-models='{json.dumps(list(VIDEO_MODELS))}'></script>"
                     if os.getenv('AZURE_VIDEO_API_KEY', '').strip() else '')
     index = (webui.FRONTEND_BUILD_DIR / 'index.html').read_text().replace(
@@ -245,6 +249,8 @@ class ChatFrontend(webui.SPAStaticFiles):
     )
 
     async def get_response(self, path, scope):
+        if path in self.workspace_assets and scope['method'] in {'GET', 'HEAD'}:
+            return Response(self.workspace_assets[path], media_type='text/javascript', headers={'Cache-Control': 'no-cache'})
         result = await super().get_response(path, scope)
         if isinstance(result, FileResponse) and Path(result.path).name == 'index.html':
             request = Request(scope)
